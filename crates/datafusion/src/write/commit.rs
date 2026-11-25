@@ -35,12 +35,16 @@ use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties,
 };
-use futures::StreamExt;
+use futures::{FutureExt, StreamExt};
 use iceberg::Catalog;
-use iceberg::spec::{DataFile, read_data_files_from_avro};
+use iceberg::spec::{
+    DataFile, FormatVersion, SchemaRef as IcebergSchemaRef, StructType,
+    read_data_files_from_avro,
+};
 use iceberg::table::Table;
 use iceberg::transaction::{ApplyTransactionAction, Transaction};
 
+use super::cleanup::CleanupGuard;
 use super::exec::DATA_FILES_COL_NAME;
 use crate::to_datafusion_error;
 
@@ -60,6 +64,48 @@ pub struct IcebergCommitExec {
 }
 
 impl IcebergCommitExec {
+    /// Decodes the data files reported by one batch of the write exec.
+    fn read_data_files(
+        batch: &RecordBatch,
+        current_schema: &IcebergSchemaRef,
+        spec_id: i32,
+        partition_type: &StructType,
+        format_version: FormatVersion,
+    ) -> Result<Vec<DataFile>> {
+        let files_array = batch
+            .column_by_name(DATA_FILES_COL_NAME)
+            .ok_or_else(|| {
+                internal_datafusion_err!("Expected 'data_files' column in input batch")
+            })?
+            .as_any()
+            .downcast_ref::<LargeBinaryArray>()
+            .ok_or_else(|| {
+                internal_datafusion_err!(
+                    "Expected 'data_files' column to be LargeBinaryArray"
+                )
+            })?;
+
+        // Each value is a separate Avro container with one or more data files.
+        let mut data_files = vec![];
+        for payload in files_array.iter() {
+            let mut payload = payload
+                .ok_or_else(|| internal_datafusion_err!("Null Avro data file payload"))?;
+            if payload.is_empty() {
+                return internal_err!("Empty Avro data file payload");
+            }
+            let files = read_data_files_from_avro(
+                &mut payload,
+                current_schema,
+                spec_id,
+                partition_type,
+                format_version,
+            )
+            .map_err(to_datafusion_error)?;
+            data_files.extend(files);
+        }
+        Ok(data_files)
+    }
+
     /// Commits the data files `input` produces to `table` through `catalog`.
     ///
     /// `input` must have a single partition, such as a
@@ -248,49 +294,52 @@ impl ExecutionPlan for IcebergCommitExec {
             let mut data_files: Vec<DataFile> = Vec::new();
             let mut total_record_count: u64 = 0;
 
-            // Execute and collect results from the input coalesced plan
+            // Execute and collect results from the input coalesced plan.
+            //
+            // The guard deletes the collected files if this stream fails or is
+            // dropped before the commit, for example when the query is
+            // cancelled.
+            let cleanup = CleanupGuard::new(table.file_io().clone());
             let mut batch_stream = input_plan.execute(0, context)?;
-
-            while let Some(batch_result) = batch_stream.next().await {
-                let batch = batch_result?;
-
-                let files_array = batch
-                    .column_by_name(DATA_FILES_COL_NAME)
-                    .ok_or_else(|| {
-                        internal_datafusion_err!(
-                            "Expected 'data_files' column in input batch"
-                        )
-                    })?
-                    .as_any()
-                    .downcast_ref::<LargeBinaryArray>()
-                    .ok_or_else(|| {
-                        internal_datafusion_err!(
-                            "Expected 'data_files' column to be LargeBinaryArray"
-                        )
-                    })?;
-
-                // Each value is a separate Avro container with one or more data files.
-                files_array.iter().try_for_each(|payload| {
-                    let mut payload = payload.ok_or_else(|| {
-                        internal_datafusion_err!("Null Avro data file payload")
-                    })?;
-                    if payload.is_empty() {
-                        return internal_err!("Empty Avro data file payload");
-                    }
-                    let files = read_data_files_from_avro(
-                        &mut payload,
+            let mut collect = |batch_result: Result<RecordBatch>| {
+                let files = batch_result.and_then(|batch| {
+                    Self::read_data_files(
+                        &batch,
                         &current_schema,
                         spec_id,
                         &partition_type,
                         format_version,
                     )
-                    .map_err(to_datafusion_error)?;
-
-                    total_record_count +=
-                        files.iter().map(|f| f.record_count()).sum::<u64>();
-                    data_files.extend(files);
-                    Ok(())
                 })?;
+                total_record_count += files.iter().map(|f| f.record_count()).sum::<u64>();
+                cleanup.track(files.iter().map(|f| f.file_path().to_string()));
+                data_files.extend(files);
+                Ok::<_, DataFusionError>(())
+            };
+
+            let mut failed = None;
+            while let Some(batch_result) = batch_stream.next().await {
+                if let Err(e) = collect(batch_result) {
+                    // Fail fast, but first take the reports that are already
+                    // buffered: the partitions that sent them have handed
+                    // their files over and will not delete them. Dropping the
+                    // stream cancels the partitions still writing, which
+                    // delete their own files. `unconstrained` keeps tokio's
+                    // task budget from reporting buffered items as pending.
+                    while let Some(Some(batch_result)) =
+                        tokio::task::coop::unconstrained(batch_stream.next())
+                            .now_or_never()
+                    {
+                        let _ = collect(batch_result);
+                    }
+                    failed = Some(e);
+                    break;
+                }
+            }
+            drop(batch_stream);
+            if let Some(e) = failed {
+                cleanup.delete().await;
+                return Err(e);
             }
 
             // If no data files were collected, return a single row with count = 0
@@ -302,10 +351,18 @@ impl ExecutionPlan for IcebergCommitExec {
             let tx = Transaction::new(&table);
             let action = tx.fast_append().add_data_files(data_files);
 
-            // Apply the action and commit the transaction
-            let _updated_table = action
-                .apply(tx)
-                .map_err(to_datafusion_error)?
+            let tx = match action.apply(tx) {
+                Ok(tx) => tx,
+                Err(e) => {
+                    cleanup.delete().await;
+                    return Err(to_datafusion_error(e));
+                }
+            };
+
+            // From here the files are never deleted: a commit that returns an
+            // error may still have succeeded.
+            cleanup.disarm();
+            let _updated_table = tx
                 .commit(catalog.as_ref())
                 .await
                 .map_err(to_datafusion_error)?;

@@ -16,22 +16,32 @@
 // under the License.
 
 //! `INSERT INTO` through a catalog-backed provider: plain, nested and
-//! partitioned tables.
+//! partitioned tables, and failed or cancelled inserts, which must leave no
+//! data files behind: they are never committed, so nothing would ever read or
+//! delete them.
 
 use std::collections::HashSet;
 use std::error::Error;
+use std::path::Path;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
-use datafusion::arrow::array::{Array, UInt64Array};
-use datafusion::arrow::datatypes::DataType;
+use datafusion::arrow::array::{Array, Int32Array, Int64Array, RecordBatch, UInt64Array};
+use datafusion::arrow::datatypes::{DataType, Field, Schema as ArrowSchema, SchemaRef};
 use datafusion::arrow::util::pretty::pretty_format_batches;
+use datafusion::catalog::streaming::StreamingTable;
+use datafusion::execution::TaskContext;
 use datafusion::execution::context::{SessionConfig, SessionContext};
+use datafusion::physical_plan::SendableRecordBatchStream;
+use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+use datafusion::physical_plan::streaming::PartitionStream;
+use futures::StreamExt;
 use iceberg::TableIdent;
 use iceberg::spec::{
     Literal, NestedField, PrimitiveType, Schema, Struct, StructType, Transform, Type,
 };
 use iceberg_datafusion::IcebergCatalogProvider;
-use iceberg_datafusion_test_tools::{FixtureCatalog, display_schema};
+use iceberg_datafusion_test_tools::{FixtureCatalog, FixtureTable, display_schema};
 
 #[tokio::test]
 async fn test_insert_into() -> Result<(), Box<dyn Error>> {
@@ -487,5 +497,317 @@ async fn test_insert_into_partitioned() -> Result<(), Box<dyn Error>> {
         "Expected partition directory: {clothing_path}"
     );
 
+    Ok(())
+}
+
+/// Source rows with exactly the table's column types, in batches of 50.
+const CREATE_SOURCE: &str = "CREATE TABLE src AS \
+    SELECT CAST(value AS INT) AS id, value AS v, value % 3 AS p \
+    FROM generate_series(1, 10000)";
+
+/// Fails with a divide by zero at row 5000, after many batches have been
+/// written, with several write partitions. The failure is in a filter, so the
+/// partition projection is not merged into a projection below it (see
+/// apache/datafusion-iceberg#92).
+const FAILING_INSERT: &str = "INSERT INTO catalog.ns.t \
+    SELECT * FROM src WHERE 10 / (v - 5000) > -100";
+
+fn failed_insert_schema() -> Result<Schema, Box<dyn Error>> {
+    Ok(Schema::builder()
+        .with_fields(vec![
+            NestedField::required(1, "id", Type::Primitive(PrimitiveType::Int)).into(),
+            NestedField::required(2, "v", Type::Primitive(PrimitiveType::Long)).into(),
+            NestedField::required(3, "p", Type::Primitive(PrimitiveType::Long)).into(),
+        ])
+        .build()?)
+}
+
+async fn failed_insert_context(fixtures: &FixtureCatalog) -> SessionContext {
+    let ctx = SessionContext::new_with_config(
+        SessionConfig::new()
+            .with_target_partitions(4)
+            .with_batch_size(50),
+    );
+    ctx.register_catalog(
+        "catalog",
+        Arc::new(
+            IcebergCatalogProvider::try_new(fixtures.catalog())
+                .await
+                .unwrap(),
+        ),
+    );
+    ctx
+}
+
+/// Counts the Parquet files under the table's data directory.
+fn data_files(table: &FixtureTable) -> usize {
+    let location = table.table().metadata().location();
+    let location = location
+        .strip_prefix("file://")
+        .or_else(|| location.strip_prefix("file:"))
+        .unwrap_or(location);
+    fn count(dir: &Path) -> usize {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return 0;
+        };
+        entries
+            .flatten()
+            .map(|entry| {
+                let path = entry.path();
+                if path.is_dir() {
+                    count(&path)
+                } else {
+                    usize::from(path.extension().is_some_and(|e| e == "parquet"))
+                }
+            })
+            .sum()
+    }
+    count(&Path::new(location).join("data"))
+}
+
+/// Waits up to 30 seconds for `done`, without blocking the runtime, so that
+/// background deletes and blocking file IO can make progress.
+async fn wait_until(mut done: impl FnMut() -> bool) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while Instant::now() < deadline {
+        if done() {
+            return true;
+        }
+        tokio::task::spawn_blocking(|| std::thread::sleep(Duration::from_millis(10)))
+            .await
+            .unwrap();
+    }
+    done()
+}
+
+async fn row_count(ctx: &SessionContext) -> Result<i64, Box<dyn Error>> {
+    let batches = ctx
+        .sql("SELECT count(*) FROM catalog.ns.t")
+        .await?
+        .collect()
+        .await?;
+    let count = batches[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .unwrap()
+        .value(0);
+    Ok(count)
+}
+
+async fn assert_failed_insert_leaves_no_files(
+    table: FixtureTable,
+    fixtures: FixtureCatalog,
+) -> Result<(), Box<dyn Error>> {
+    let ctx = failed_insert_context(&fixtures).await;
+    ctx.sql(CREATE_SOURCE).await?.collect().await?;
+
+    let err = ctx.sql(FAILING_INSERT).await?.collect().await.unwrap_err();
+    assert!(err.to_string().contains("Divide by zero"), "{err}");
+
+    // Partitions still writing when the error is returned are cancelled, and
+    // delete their files in background tasks.
+    wait_until(|| data_files(&table) == 0).await;
+    assert_eq!(data_files(&table), 0);
+    assert_eq!(row_count(&ctx).await?, 0);
+
+    // A later INSERT still works.
+    ctx.sql("INSERT INTO catalog.ns.t SELECT * FROM src WHERE id = 1")
+        .await?
+        .collect()
+        .await?;
+    assert_eq!(row_count(&ctx).await?, 1);
+    assert!(data_files(&table) > 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn failed_insert_leaves_no_data_files() -> Result<(), Box<dyn Error>> {
+    let fixtures = FixtureCatalog::try_new().await?;
+    let table = fixtures
+        .table(TableIdent::from_strs(["ns", "t"])?, failed_insert_schema()?)
+        // Small files, so files are completed before the failure.
+        .property("write.target-file-size-bytes", "1024")
+        .create()
+        .await?;
+    assert_failed_insert_leaves_no_files(table, fixtures).await
+}
+
+#[tokio::test]
+async fn failed_partitioned_insert_leaves_no_data_files() -> Result<(), Box<dyn Error>> {
+    let fixtures = FixtureCatalog::try_new().await?;
+    let table = fixtures
+        .table(TableIdent::from_strs(["ns", "t"])?, failed_insert_schema()?)
+        .partition_by("p", Transform::Identity)
+        .property("write.target-file-size-bytes", "1024")
+        .create()
+        .await?;
+    assert_failed_insert_leaves_no_files(table, fixtures).await
+}
+
+/// What a [`SourcePartition`] does after yielding its rows.
+#[derive(Debug, Clone, Copy)]
+enum Then {
+    End,
+    Fail,
+    /// Yields no rows and never ends.
+    Hang,
+}
+
+/// A source partition that yields 1000 rows, then ends or fails, or never
+/// yields anything.
+#[derive(Debug)]
+struct SourcePartition {
+    schema: SchemaRef,
+    then: Then,
+}
+
+impl PartitionStream for SourcePartition {
+    fn schema(&self) -> &SchemaRef {
+        &self.schema
+    }
+
+    fn execute(&self, _ctx: Arc<TaskContext>) -> SendableRecordBatchStream {
+        let schema = Arc::clone(&self.schema);
+        let then = self.then;
+        let stream = if !matches!(then, Then::Hang) {
+            let batches = (0..20).map(move |i| {
+                let ids = (i * 50..(i + 1) * 50).collect::<Vec<i32>>();
+                Ok(RecordBatch::try_new(
+                    Arc::clone(&schema),
+                    vec![
+                        Arc::new(Int32Array::from(ids.clone())),
+                        Arc::new(Int64Array::from_iter_values(
+                            ids.iter().map(|&i| i as i64),
+                        )),
+                        Arc::new(Int64Array::from_iter_values(
+                            ids.iter().map(|&i| (i % 3) as i64),
+                        )),
+                    ],
+                )?)
+            });
+            let fail = matches!(then, Then::Fail).then(|| {
+                Err(datafusion::error::DataFusionError::Execution(
+                    "source failed".to_string(),
+                ))
+            });
+            futures::stream::iter(batches.chain(fail)).boxed()
+        } else {
+            futures::stream::pending().boxed()
+        };
+        Box::pin(RecordBatchStreamAdapter::new(
+            Arc::clone(&self.schema),
+            stream,
+        ))
+    }
+}
+
+/// An unpartitioned table and a context whose `src` table has one source
+/// partition for each entry of `sources`, with no repartitioning, so each
+/// feeds its own write partition.
+async fn streaming_insert_setup(
+    sources: &[Then],
+) -> Result<(SessionContext, FixtureTable, FixtureCatalog), Box<dyn Error>> {
+    let fixtures = FixtureCatalog::try_new().await?;
+    let table = fixtures
+        .table(TableIdent::from_strs(["ns", "t"])?, failed_insert_schema()?)
+        .property("write.target-file-size-bytes", "1024")
+        .create()
+        .await?;
+    let ctx = SessionContext::new_with_config(
+        SessionConfig::new()
+            .with_target_partitions(sources.len())
+            .with_batch_size(50),
+    );
+    ctx.register_catalog(
+        "catalog",
+        Arc::new(IcebergCatalogProvider::try_new(fixtures.catalog()).await?),
+    );
+    let source_schema = Arc::new(ArrowSchema::new(vec![
+        Field::new("id", DataType::Int32, false),
+        Field::new("v", DataType::Int64, false),
+        Field::new("p", DataType::Int64, false),
+    ]));
+    let partitions = sources
+        .iter()
+        .map(|&then| {
+            Arc::new(SourcePartition {
+                schema: Arc::clone(&source_schema),
+                then,
+            }) as Arc<dyn PartitionStream>
+        })
+        .collect();
+    ctx.register_table(
+        "src",
+        Arc::new(StreamingTable::try_new(source_schema, partitions)?),
+    )?;
+    Ok((ctx, table, fixtures))
+}
+
+fn spawn_insert(
+    ctx: &SessionContext,
+) -> tokio::task::JoinHandle<datafusion::error::Result<Vec<RecordBatch>>> {
+    let ctx = ctx.clone();
+    tokio::spawn(async move {
+        ctx.sql("INSERT INTO catalog.ns.t SELECT * FROM src")
+            .await?
+            .collect()
+            .await
+    })
+}
+
+/// Cancelling an INSERT after one write partition has finished must delete
+/// the files that partition already handed to the commit.
+#[tokio::test]
+async fn cancelled_insert_leaves_no_data_files() -> Result<(), Box<dyn Error>> {
+    let (ctx, table, _fixtures) =
+        streaming_insert_setup(&[Then::End, Then::Hang]).await?;
+    let insert = spawn_insert(&ctx);
+
+    // Wait until the finite partition has written all its files and handed
+    // them to the commit, while the other one keeps the INSERT running.
+    let mut last = 0;
+    let mut stable = 0;
+    assert!(
+        wait_until(|| {
+            let now = data_files(&table);
+            stable = if now > 0 && now == last {
+                stable + 1
+            } else {
+                0
+            };
+            last = now;
+            stable >= 50
+        })
+        .await
+    );
+    assert!(!insert.is_finished());
+
+    insert.abort();
+    assert!(insert.await.unwrap_err().is_cancelled());
+
+    // The guards delete the files in background tasks.
+    wait_until(|| data_files(&table) == 0).await;
+    assert_eq!(data_files(&table), 0);
+    assert_eq!(row_count(&ctx).await?, 0);
+    Ok(())
+}
+
+/// A failed INSERT returns its error without waiting for the other
+/// partitions, and still deletes the files of a partition that finished.
+#[tokio::test]
+async fn failed_insert_does_not_wait_for_other_partitions() -> Result<(), Box<dyn Error>>
+{
+    let (ctx, table, _fixtures) =
+        streaming_insert_setup(&[Then::End, Then::Fail, Then::Hang]).await?;
+    let insert = spawn_insert(&ctx);
+
+    assert!(wait_until(|| insert.is_finished()).await);
+    let err = insert.await?.unwrap_err();
+    assert!(err.to_string().contains("source failed"), "{err}");
+
+    wait_until(|| data_files(&table) == 0).await;
+    assert_eq!(data_files(&table), 0);
+    assert_eq!(row_count(&ctx).await?, 0);
     Ok(())
 }
