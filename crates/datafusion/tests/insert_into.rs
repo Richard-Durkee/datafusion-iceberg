@@ -550,6 +550,23 @@ async fn insert(
     fanout: bool,
     source: &str,
 ) -> Result<(String, String), Box<dyn Error>> {
+    let (_fixtures, harness) = insert_harness(transform, fanout).await?;
+    let (plan, _) = harness
+        .query(&format!("INSERT INTO iceberg.default.t {source}"))
+        .await?;
+    let (_, rows) = harness
+        .query("SELECT * FROM iceberg.default.t ORDER BY id")
+        .await?;
+    Ok((plan, rows))
+}
+
+/// A harness over a new, empty table `iceberg.default.t (id, cat)`, partitioned
+/// by `transform` of `cat` if given and written with or without fanout. The
+/// table lives as long as the returned catalog.
+async fn insert_harness(
+    transform: Option<Transform>,
+    fanout: bool,
+) -> Result<(FixtureCatalog, IcebergTestHarness), Box<dyn Error>> {
     let fixtures = FixtureCatalog::try_new().await?;
     let mut table = fixtures
         .table(
@@ -579,14 +596,67 @@ async fn insert(
         )
         .build()
         .await?;
+    Ok((fixtures, harness))
+}
 
-    let (plan, _) = harness
-        .query(&format!("INSERT INTO iceberg.default.t {source}"))
+/// Runs `EXPLAIN ANALYZE` over an insert of [`ROWS`] into a table set up as
+/// [`insert_harness`] does, showing only row and byte metrics, which don't
+/// change between runs.
+async fn explain_analyze_insert(
+    transform: Option<Transform>,
+    fanout: bool,
+) -> Result<String, Box<dyn Error>> {
+    let (_fixtures, harness) = insert_harness(transform, fanout).await?;
+    harness
+        .query("SET datafusion.explain.analyze_categories = 'rows,bytes'")
         .await?;
-    let (_, rows) = harness
-        .query("SELECT * FROM iceberg.default.t ORDER BY id")
+    let (_, explain) = harness
+        .query(&format!(
+            "EXPLAIN ANALYZE INSERT INTO iceberg.default.t {ROWS}"
+        ))
         .await?;
-    Ok((plan, rows))
+    Ok(explain)
+}
+
+/// The write reports the rows, files and bytes it wrote, and the commit the
+/// files, rows, bytes and partitions it committed.
+#[tokio::test]
+async fn reports_write_and_commit_metrics() -> Result<(), Box<dyn Error>> {
+    let explain = explain_analyze_insert(Some(Transform::Identity), true).await?;
+
+    insta::assert_snapshot!(explain, @r"
+    +-------------------+---------------------------------------------------------------------------------------------------------------------------------------------------------------------------+
+    | plan_type         | plan                                                                                                                                                                      |
+    +-------------------+---------------------------------------------------------------------------------------------------------------------------------------------------------------------------+
+    | Plan with Metrics | DataSinkExec: sink=IcebergCommitSink(table=default.t), metrics=[bytes_committed=1760.0 B, data_files_committed=2, partitions_committed=2, rows_committed=4]               |
+    |                   |   IcebergWriteExec: table=default.t, metrics=[bytes_written=1760.0 B, data_files_written=2, rows_written=4]                                                               |
+    |                   |     ProjectionExec: expr=[column1@0 as id, column2@1 as cat, iceberg_partition_values(cat) as _partition], metrics=[output_rows=4, output_bytes=32.0 B, output_batches=1] |
+    |                   |       DataSourceExec: partitions=1, partition_sizes=[1], metrics=[]                                                                                                       |
+    |                   |                                                                                                                                                                           |
+    +-------------------+---------------------------------------------------------------------------------------------------------------------------------------------------------------------------+
+    ");
+
+    Ok(())
+}
+
+/// An unpartitioned table is written by a single writer into one file.
+#[tokio::test]
+async fn reports_write_and_commit_metrics_unpartitioned() -> Result<(), Box<dyn Error>> {
+    let explain = explain_analyze_insert(None, false).await?;
+
+    insta::assert_snapshot!(explain, @r"
+    +-------------------+------------------------------------------------------------------------------------------------------------------------------------------------------------+
+    | plan_type         | plan                                                                                                                                                       |
+    +-------------------+------------------------------------------------------------------------------------------------------------------------------------------------------------+
+    | Plan with Metrics | DataSinkExec: sink=IcebergCommitSink(table=default.t), metrics=[bytes_committed=895.0 B, data_files_committed=1, partitions_committed=1, rows_committed=4] |
+    |                   |   IcebergWriteExec: table=default.t, metrics=[bytes_written=895.0 B, data_files_written=1, rows_written=4]                                                 |
+    |                   |     ProjectionExec: expr=[column1@0 as id, column2@1 as cat], metrics=[output_rows=4, output_bytes=32.0 B, output_batches=1]                               |
+    |                   |       DataSourceExec: partitions=1, partition_sizes=[1], metrics=[]                                                                                        |
+    |                   |                                                                                                                                                            |
+    +-------------------+------------------------------------------------------------------------------------------------------------------------------------------------------------+
+    ");
+
+    Ok(())
 }
 
 /// The clustered writer needs its input sorted by partition, so `IcebergWriteExec`

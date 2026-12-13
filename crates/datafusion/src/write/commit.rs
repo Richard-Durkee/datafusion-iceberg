@@ -15,6 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use std::collections::HashSet;
 use std::fmt::{Debug, Formatter};
 use std::sync::Arc;
 
@@ -25,6 +26,9 @@ use datafusion::common::{exec_datafusion_err, exec_err};
 use datafusion::datasource::sink::DataSink;
 use datafusion::error::Result;
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
+use datafusion::physical_plan::metrics::{
+    ExecutionPlanMetricsSet, MetricBuilder, MetricCategory, MetricType, MetricsSet,
+};
 use datafusion::physical_plan::{DisplayAs, DisplayFormatType};
 use futures::StreamExt;
 use iceberg::Catalog;
@@ -52,6 +56,7 @@ pub struct IcebergCommitSink {
     table: Table,
     catalog: Arc<dyn Catalog>,
     schema: ArrowSchemaRef,
+    metrics: ExecutionPlanMetricsSet,
 }
 
 impl IcebergCommitSink {
@@ -61,6 +66,7 @@ impl IcebergCommitSink {
             table,
             catalog,
             schema: IcebergWriteExec::make_result_schema(),
+            metrics: ExecutionPlanMetricsSet::new(),
         }
     }
 
@@ -107,6 +113,10 @@ impl DataSink for IcebergCommitSink {
         &self.schema
     }
 
+    fn metrics(&self) -> Option<MetricsSet> {
+        Some(self.metrics.clone_inner())
+    }
+
     async fn write_all(
         &self,
         mut data: SendableRecordBatchStream,
@@ -117,6 +127,19 @@ impl DataSink for IcebergCommitSink {
         let partition_type = metadata.default_partition_type();
         let current_schema = metadata.current_schema();
         let format_version = metadata.format_version();
+
+        let summary = || MetricBuilder::new(&self.metrics).with_type(MetricType::Summary);
+        let commit_time = summary().subset_time("commit_time", 0);
+        let data_files_committed = summary()
+            .with_category(MetricCategory::Rows)
+            .counter("data_files_committed", 0);
+        let rows_committed = summary()
+            .with_category(MetricCategory::Rows)
+            .counter("rows_committed", 0);
+        let bytes_committed = summary().bytes_counter("bytes_committed", 0);
+        let partitions_committed = MetricBuilder::new(&self.metrics)
+            .with_category(MetricCategory::Rows)
+            .counter("partitions_committed", 0);
 
         let mut data_files: Vec<DataFile> = Vec::new();
         let mut total_record_count: u64 = 0;
@@ -165,15 +188,32 @@ impl DataSink for IcebergCommitSink {
             return Ok(0);
         }
 
+        let file_count = data_files.len();
+        let byte_count: u64 = data_files.iter().map(|f| f.file_size_in_bytes()).sum();
+        let partition_count = data_files
+            .iter()
+            .map(|f| f.partition())
+            .collect::<HashSet<_>>()
+            .len();
+
         let tx = Transaction::new(&self.table);
-        tx.fast_append()
+        let action = tx
+            .fast_append()
             .add_data_files(data_files)
             .apply(tx)
-            .map_err(to_datafusion_error)?
-            .commit(self.catalog.as_ref())
-            .await
             .map_err(to_datafusion_error)?;
+        {
+            let _timer = commit_time.timer();
+            action
+                .commit(self.catalog.as_ref())
+                .await
+                .map_err(to_datafusion_error)?;
+        }
 
+        data_files_committed.add(file_count);
+        rows_committed.add(total_record_count as usize);
+        bytes_committed.add(byte_count as usize);
+        partitions_committed.add(partition_count);
         Ok(total_record_count)
     }
 }
@@ -259,6 +299,14 @@ mod tests {
         Ok(pretty_format_batches(&batches)?.to_string())
     }
 
+    /// The value of the sink's count metric `name`.
+    fn metric(plan: &DataSinkExec, name: &str) -> usize {
+        plan.metrics()
+            .and_then(|metrics| metrics.sum_by_name(name))
+            .map(|value| value.as_usize())
+            .unwrap_or_else(|| panic!("no metric {name}"))
+    }
+
     /// The files of every payload, however many each holds, are committed in
     /// one snapshot, and the output counts their records.
     #[tokio::test]
@@ -294,6 +342,12 @@ mod tests {
         files.sort();
         assert_eq!(files, ["a.parquet", "b.parquet", "c.parquet"]);
 
+        // Each test file is 1024 bytes and in the one, unpartitioned partition.
+        assert_eq!(metric(&plan, "data_files_committed"), 3);
+        assert_eq!(metric(&plan, "rows_committed"), 600);
+        assert_eq!(metric(&plan, "bytes_committed"), 3 * 1024);
+        assert_eq!(metric(&plan, "partitions_committed"), 1);
+
         Ok(())
     }
 
@@ -313,6 +367,8 @@ mod tests {
 
         let committed = table.catalog().load_table(table.ident()).await?;
         assert_eq!(committed.metadata().snapshots().count(), 0);
+        assert_eq!(metric(&plan, "data_files_committed"), 0);
+        assert_eq!(metric(&plan, "rows_committed"), 0);
 
         Ok(())
     }

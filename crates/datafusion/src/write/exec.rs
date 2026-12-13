@@ -36,6 +36,10 @@ use datafusion::physical_expr::{
     PhysicalSortExpr,
 };
 use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
+use datafusion::physical_plan::metrics::{
+    Count, ExecutionPlanMetricsSet, MetricBuilder, MetricCategory, MetricType,
+    MetricsSet, Time,
+};
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, ExecutionPlanProperties, PlanProperties,
@@ -74,6 +78,7 @@ pub struct IcebergWriteExec {
     result_schema: ArrowSchemaRef,
     plan_properties: Arc<PlanProperties>,
     required_ordering: Option<OrderingRequirements>,
+    metrics: ExecutionPlanMetricsSet,
 }
 
 impl IcebergWriteExec {
@@ -101,6 +106,7 @@ impl IcebergWriteExec {
             result_schema: Self::make_result_schema(),
             plan_properties,
             required_ordering,
+            metrics: ExecutionPlanMetricsSet::new(),
         })
     }
 
@@ -245,6 +251,10 @@ impl ExecutionPlan for IcebergWriteExec {
         Ok(TreeNodeRecursion::Continue)
     }
 
+    fn metrics(&self) -> Option<MetricsSet> {
+        Some(self.metrics.clone_inner())
+    }
+
     fn with_new_children(
         self: Arc<Self>,
         children: Vec<Arc<dyn ExecutionPlan>>,
@@ -362,6 +372,8 @@ impl ExecutionPlan for IcebergWriteExec {
             Arc::clone(&context),
         )?;
 
+        let metrics = WriteMetrics::new(&self.metrics, partition);
+
         // Create write stream
         let stream = futures::stream::once(async move {
             let mut task_writer = task_writer;
@@ -369,10 +381,16 @@ impl ExecutionPlan for IcebergWriteExec {
 
             while let Some(batch) = input_stream.next().await {
                 let batch = batch?;
+                metrics.rows_written.add(batch.num_rows());
+                let _timer = metrics.write_time.timer();
                 task_writer.write(batch).await?;
             }
 
-            let data_files = task_writer.close().await?;
+            let data_files = {
+                let _timer = metrics.write_time.timer();
+                task_writer.close().await?
+            };
+            metrics.record_files(&data_files);
 
             Self::make_result_batch(data_files, &partition_type, format_version)
         })
@@ -382,6 +400,44 @@ impl ExecutionPlan for IcebergWriteExec {
             Arc::clone(&self.result_schema),
             stream,
         )))
+    }
+}
+
+/// The metrics of one write task.
+struct WriteMetrics {
+    rows_written: Count,
+    data_files_written: Count,
+    bytes_written: Count,
+    /// Time spent writing batches and closing the files, without the time
+    /// spent waiting for input.
+    write_time: Time,
+}
+
+impl WriteMetrics {
+    fn new(metrics: &ExecutionPlanMetricsSet, partition: usize) -> Self {
+        let summary = || MetricBuilder::new(metrics).with_type(MetricType::Summary);
+        Self {
+            rows_written: summary()
+                .with_category(MetricCategory::Rows)
+                .counter("rows_written", partition),
+            data_files_written: summary()
+                .with_category(MetricCategory::Rows)
+                .counter("data_files_written", partition),
+            bytes_written: summary().bytes_counter("bytes_written", partition),
+            write_time: summary().subset_time("write_time", partition),
+        }
+    }
+
+    /// Records the files the task wrote. Their sizes are the closed files'
+    /// sizes, so they include the Parquet footer.
+    fn record_files(&self, data_files: &[DataFile]) {
+        self.data_files_written.add(data_files.len());
+        self.bytes_written.add(
+            data_files
+                .iter()
+                .map(|file| file.file_size_in_bytes() as usize)
+                .sum(),
+        );
     }
 }
 
