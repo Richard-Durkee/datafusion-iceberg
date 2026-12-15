@@ -28,6 +28,7 @@ version = { workspace = true }
 [dependencies]
 async-trait = { workspace = true }
 bytes = "1"
+crc32fast = "1"
 # For its Arrow and Parquet re-exports, which keep this crate on the versions the
 # rest of the workspace resolves to, and for `SessionContext::sql` in the harness.
 datafusion = { workspace = true, features = ["parquet", "sql"] }
@@ -35,6 +36,7 @@ futures = "0.3"
 iceberg = { workspace = true }
 rand = { version = "0.10", default-features = false, features = ["alloc"] }
 rand_pcg = "0.10"
+roaring = "0.11"
 serde = { version = "1", features = ["derive"] }
 tempfile = "3.18"
 typetag = "0.2"

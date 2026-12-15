@@ -3518,11 +3518,13 @@ version = "0.12.0"
 dependencies = [
  "async-trait",
  "bytes",
+ "crc32fast",
  "datafusion",
  "futures",
  "iceberg",
  "rand 0.10.5",
  "rand_pcg",
+ "roaring",
  "serde",
  "tempfile",
  "tokio",

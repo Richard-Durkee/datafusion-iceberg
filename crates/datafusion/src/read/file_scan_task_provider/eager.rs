@@ -21,7 +21,8 @@ use datafusion::common::{Result, Statistics, exec_err};
 use datafusion::physical_plan::Partitioning;
 use futures::StreamExt;
 use futures::stream::BoxStream;
-use iceberg::scan::FileScanTask;
+use iceberg::scan::{FileScanTask, FileScanTaskDeleteFile};
+use iceberg::spec::{DataContentType, DataFileFormat};
 use std::collections::BTreeSet;
 use std::fmt::Formatter;
 use std::sync::Arc;
@@ -31,8 +32,9 @@ use super::provider::{FileScanTaskProvider, FileScanTaskProviderContext};
 /// Files discovered before execution, in groups that each become one output
 /// partition. Group order and empty groups are retained.
 /// Row counts sum the retained file record counts. The sum is exact when every
-/// task reads a whole file with no row predicate and no deletes, and an upper
-/// bound otherwise.
+/// task reads a whole file with no row predicate and no deletes other than a
+/// deletion vector, whose deleted rows are subtracted. It is an upper bound
+/// otherwise.
 #[derive(Debug)]
 pub struct EagerFileScanTaskProvider {
     file_scan_tasks: Vec<Vec<FileScanTask>>,
@@ -99,14 +101,15 @@ impl FileScanTaskProvider for EagerFileScanTaskProvider {
         let rows = groups.iter().flatten().try_fold(0_usize, |rows, task| {
             rows.checked_add(usize::try_from(task.record_count()?).ok()?)
         });
+        let exact_rows = groups.iter().flatten().try_fold(0_usize, |rows, task| {
+            rows.checked_add(usize::try_from(exact_row_count(task)?).ok()?)
+        });
         // Predicates and deletes may reduce a positive count, but cannot add rows.
-        let num_rows = match rows {
-            Some(0) => Precision::Exact(0),
-            Some(rows) if groups.iter().flatten().all(returns_every_record) => {
-                Precision::Exact(rows)
-            }
-            Some(rows) => Precision::Inexact(rows),
-            None => Precision::Absent,
+        let num_rows = match (rows, exact_rows) {
+            (Some(0), _) => Precision::Exact(0),
+            (Some(_), Some(exact_rows)) => Precision::Exact(exact_rows),
+            (Some(rows), None) => Precision::Inexact(rows),
+            (None, _) => Precision::Absent,
         };
         Ok(Statistics::new_unknown(schema).with_num_rows(num_rows))
     }
@@ -135,20 +138,37 @@ impl FileScanTaskProvider for EagerFileScanTaskProvider {
     }
 }
 
-/// Whether `task` reads a whole file with no row predicate and no deletes, so it
-/// returns exactly its record count.
-fn returns_every_record(task: &FileScanTask) -> bool {
-    task.predicate().is_none()
-        && task.deletes().is_empty()
-        && task.start() == 0
-        && task.length() == task.file_size_in_bytes()
+/// The number of rows `task` returns, if the metadata says so exactly. This is
+/// the case when it reads a whole file with no row predicate, and the file has
+/// no deletes or only a deletion vector, whose record count is the number of
+/// rows it deletes.
+fn exact_row_count(task: &FileScanTask) -> Option<u64> {
+    if task.predicate().is_some()
+        || task.start() != 0
+        || task.length() != task.file_size_in_bytes()
+    {
+        return None;
+    }
+    let records = task.record_count()?;
+    match task.deletes() {
+        [] => Some(records),
+        [deletion_vector] if is_deletion_vector_of(deletion_vector, task) => {
+            records.checked_sub(deletion_vector.record_count()?)
+        }
+        _ => None,
+    }
+}
+
+fn is_deletion_vector_of(delete: &FileScanTaskDeleteFile, task: &FileScanTask) -> bool {
+    delete.file_type() == DataContentType::PositionDeletes
+        && delete.file_format() == DataFileFormat::Puffin
+        && delete.referenced_data_file() == Some(task.data_file_path())
 }
 
 #[cfg(test)]
 mod tests {
     use iceberg::expr::BoundPredicate;
-    use iceberg::scan::FileScanTaskDeleteFile;
-    use iceberg::spec::{DataContentType, DataFileFormat, Schema as IcebergSchema};
+    use iceberg::spec::Schema as IcebergSchema;
 
     use super::*;
 
@@ -213,6 +233,89 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn subtracts_the_rows_of_a_deletion_vector() -> Result<()> {
+        let provider = EagerFileScanTaskProvider::try_new(vec![
+            vec![task(
+                Some(10),
+                2,
+                None,
+                vec![deletion_vector("data.parquet", 4)],
+            )],
+            vec![file_task(Some(7))],
+        ])?;
+        let schema = Schema::empty();
+        assert_eq!(
+            provider.partition_statistics(None, &schema)?.num_rows,
+            Precision::Exact(13)
+        );
+        assert_eq!(
+            provider.partition_statistics(Some(0), &schema)?.num_rows,
+            Precision::Exact(6)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn deletes_other_than_one_deletion_vector_of_the_file_are_inexact() -> Result<()> {
+        let cases = [
+            vec![deletion_vector("other.parquet", 4)],
+            vec![deletion_vector("data.parquet", 11)],
+            // The planner lists equality deletes before the deletion vector.
+            vec![equality_delete_file(), deletion_vector("data.parquet", 4)],
+            vec![file_scoped_position_delete_file("data.parquet")],
+        ];
+        for deletes in cases {
+            let provider = EagerFileScanTaskProvider::try_new(vec![vec![task(
+                Some(10),
+                2,
+                None,
+                deletes,
+            )]])?;
+            assert_eq!(
+                provider
+                    .partition_statistics(None, &Schema::empty())?
+                    .num_rows,
+                Precision::Inexact(10)
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_deletion_vector_of_every_row_leaves_exactly_zero_rows() -> Result<()> {
+        let provider = EagerFileScanTaskProvider::try_new(vec![vec![task(
+            Some(10),
+            2,
+            None,
+            vec![deletion_vector("data.parquet", 10)],
+        )]])?;
+        assert_eq!(
+            provider
+                .partition_statistics(None, &Schema::empty())?
+                .num_rows,
+            Precision::Exact(0)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_deletion_vector_with_a_predicate_is_inexact() -> Result<()> {
+        let provider = EagerFileScanTaskProvider::try_new(vec![vec![task(
+            Some(10),
+            2,
+            Some(BoundPredicate::AlwaysTrue),
+            vec![deletion_vector("data.parquet", 4)],
+        )]])?;
+        assert_eq!(
+            provider
+                .partition_statistics(None, &Schema::empty())?
+                .num_rows,
+            Precision::Inexact(10)
+        );
+        Ok(())
+    }
+
     // Only metadata is inspected; these files are never opened.
     fn file_task(record_count: Option<u64>) -> FileScanTask {
         task(record_count, 2, None, vec![])
@@ -237,6 +340,49 @@ mod tests {
             .with_predicate(predicate)
             .with_deletes(deletes)
             .with_case_sensitive(true)
+            .build()
+            .unwrap()
+    }
+
+    fn deletion_vector(data_file: &str, deleted_rows: u64) -> FileScanTaskDeleteFile {
+        FileScanTaskDeleteFile::builder()
+            .with_file_path("deletes.puffin".to_string())
+            .with_file_size_in_bytes(1)
+            .with_file_type(DataContentType::PositionDeletes)
+            .with_file_format(DataFileFormat::Puffin)
+            .with_partition_spec_id(0)
+            .with_referenced_data_file(Some(data_file.to_string()))
+            .with_content_offset(Some(4))
+            .with_content_size_in_bytes(Some(1))
+            .with_record_count(Some(deleted_rows))
+            .build()
+            .unwrap()
+    }
+
+    /// A Parquet position delete file scoped to one data file, as format v2
+    /// allows. Unlike a deletion vector, its record count may include positions
+    /// that other delete files also delete.
+    fn file_scoped_position_delete_file(data_file: &str) -> FileScanTaskDeleteFile {
+        FileScanTaskDeleteFile::builder()
+            .with_file_path("deletes.parquet".to_string())
+            .with_file_size_in_bytes(1)
+            .with_file_type(DataContentType::PositionDeletes)
+            .with_file_format(DataFileFormat::Parquet)
+            .with_partition_spec_id(0)
+            .with_referenced_data_file(Some(data_file.to_string()))
+            .with_record_count(Some(4))
+            .build()
+            .unwrap()
+    }
+
+    fn equality_delete_file() -> FileScanTaskDeleteFile {
+        FileScanTaskDeleteFile::builder()
+            .with_file_path("eq-deletes.parquet".to_string())
+            .with_file_size_in_bytes(1)
+            .with_file_type(DataContentType::EqualityDeletes)
+            .with_file_format(DataFileFormat::Parquet)
+            .with_partition_spec_id(0)
+            .with_equality_ids(Some(vec![1]))
             .build()
             .unwrap()
     }
