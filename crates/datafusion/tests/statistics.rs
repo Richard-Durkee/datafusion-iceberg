@@ -19,10 +19,14 @@
 mod tests {
     use std::sync::Arc;
 
+    use datafusion::arrow::array::{Int64Array, RecordBatch};
     use datafusion::error::Result;
+    use iceberg::TableIdent;
+    use iceberg::spec::{NestedField, PrimitiveType, Schema, Type};
     use iceberg_datafusion::{IcebergDataFusionConfig, IcebergTableProviderFactory};
     use iceberg_datafusion_test_tools::{
-        IcebergTestHarness, ReadCountingStorageFactory, create_taxi_table,
+        FixtureCatalog, FixtureTable, IcebergTestHarness, ReadCountingStorageFactory,
+        create_taxi_table,
     };
 
     #[tokio::test]
@@ -103,13 +107,20 @@ mod tests {
     async fn eager_taxi_harness(
         storage: &ReadCountingStorageFactory,
     ) -> Result<IcebergTestHarness> {
+        eager_harness(storage, create_taxi_table().await?).await
+    }
+
+    async fn eager_harness(
+        storage: &ReadCountingStorageFactory,
+        table: FixtureTable,
+    ) -> Result<IcebergTestHarness> {
         IcebergTestHarness::builder()
             .with_iceberg_table_factory(
                 IcebergTableProviderFactory::new_with_storage_factory(Arc::new(
                     storage.clone(),
                 )),
             )
-            .with_table(create_taxi_table().await?)
+            .with_table(table)
             .with_session_extension(|mut state| {
                 state
                     .config()
@@ -172,6 +183,56 @@ mod tests {
         +----------+
         ");
         assert_ne!(storage.take_reads(), 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn eager_count_star_subtracts_deletion_vectors_without_reading_files()
+    -> Result<()> {
+        let schema = Schema::builder()
+            .with_fields(vec![
+                NestedField::required(1, "id", Type::Primitive(PrimitiveType::Long))
+                    .into(),
+            ])
+            .build()
+            .unwrap();
+        let mut table = FixtureCatalog::try_new()
+            .await?
+            .table(TableIdent::from_strs(["default", "items"]).unwrap(), schema)
+            .create()
+            .await?;
+        let ids = |ids: Vec<i64>| {
+            RecordBatch::try_from_iter([("id", Arc::new(Int64Array::from(ids)) as _)])
+        };
+        let files = table
+            .append()
+            .file(ids(vec![1, 2, 3])?)
+            .file(ids(vec![4, 5])?)
+            .commit()
+            .await?;
+        table
+            .delete_with_deletion_vector(&files[0], &[0, 2])
+            .await?;
+        table.delete_with_deletion_vector(&files[1], &[1]).await?;
+
+        let storage = ReadCountingStorageFactory::default();
+        let harness = eager_harness(&storage, table).await?;
+        let (plan, _) = harness.query("SELECT count(*) FROM items").await?;
+        insta::assert_snapshot!(plan, @"
+        ProjectionExec: expr=[2 as count(*)]
+          PlaceholderRowExec
+        ");
+        assert_eq!(storage.take_reads(), 0);
+
+        let (_, rows) = harness.query("SELECT id FROM items ORDER BY id").await?;
+        insta::assert_snapshot!(rows, @"
+        +----+
+        | id |
+        +----+
+        | 2  |
+        | 4  |
+        +----+
+        ");
         Ok(())
     }
 }

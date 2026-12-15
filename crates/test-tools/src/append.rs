@@ -28,10 +28,12 @@ use datafusion::common::{exec_datafusion_err, exec_err, not_impl_err};
 use datafusion::error::Result;
 use datafusion::parquet::file::properties::WriterProperties;
 use iceberg::arrow::{RecordBatchPartitionSplitter, schema_to_arrow_schema};
+use iceberg::metadata_columns::RESERVED_FIELD_ID_POS;
+use iceberg::puffin::{Blob, CompressionCodec, DELETION_VECTOR_V1, PuffinWriter};
 use iceberg::spec::{
-    DataContentType, DataFile, DataFileFormat, FormatVersion, MAIN_BRANCH,
-    ManifestListWriter, ManifestWriterBuilder, NullOrder, Operation, Schema, Snapshot,
-    SnapshotSummaryCollector, SortDirection, SortOrder, Summary, TableMetadata,
+    DataContentType, DataFile, DataFileBuilder, DataFileFormat, FormatVersion,
+    MAIN_BRANCH, ManifestListWriter, ManifestWriterBuilder, NullOrder, Operation, Schema,
+    Snapshot, SnapshotSummaryCollector, SortDirection, SortOrder, Summary, TableMetadata,
     Transform, UNASSIGNED_SEQUENCE_NUMBER,
 };
 use iceberg::writer::base_writer::position_delete_writer::{
@@ -43,6 +45,7 @@ use iceberg::writer::file_writer::location_generator::{
 };
 use iceberg::writer::file_writer::rolling_writer::RollingFileWriterBuilder;
 use iceberg::writer::{IcebergWriter, IcebergWriterBuilder};
+use roaring::RoaringTreemap;
 
 use crate::FixtureTable;
 use crate::error::df_err;
@@ -243,6 +246,93 @@ impl FixtureTable {
         Ok(delete)
     }
 
+    /// Commits a deletion vector for `file`, a previously appended data file of
+    /// an unpartitioned table, upgrading the table to format version 3 first.
+    /// Each position is a zero-based row in the file, which must not have a
+    /// deletion vector yet. Fixtures can't append to the table afterwards.
+    pub async fn delete_with_deletion_vector(
+        &mut self,
+        file: &DataFile,
+        positions: &[u64],
+    ) -> Result<DataFile> {
+        if !self
+            .table()
+            .metadata()
+            .default_partition_spec()
+            .is_unpartitioned()
+        {
+            return not_impl_err!(
+                "fixture deletion vectors require an unpartitioned table"
+            );
+        }
+        if positions.is_empty() || positions.iter().any(|pos| *pos >= file.record_count())
+        {
+            return exec_err!("expected at least one valid position to delete");
+        }
+        let metadata = self
+            .table()
+            .metadata()
+            .clone()
+            .into_builder(Some(self.metadata_location()?.to_string()))
+            .upgrade_format_version(FormatVersion::V3)
+            .map_err(df_err)?
+            .build()
+            .map_err(df_err)?
+            .metadata;
+        self.commit(metadata).await?;
+
+        let positions: RoaringTreemap = positions.iter().copied().collect();
+        let table = self.table();
+        let metadata = table.metadata();
+        let path = format!(
+            "{}/data/deletes-{}.puffin",
+            metadata.location(),
+            next_snapshot_id(metadata)
+        );
+        let output = table.file_io().new_output(&path).map_err(df_err)?;
+        let mut writer = PuffinWriter::new(&output, HashMap::new(), false)
+            .await
+            .map_err(df_err)?;
+        let blob = Blob::builder()
+            .r#type(DELETION_VECTOR_V1.to_string())
+            .fields(vec![RESERVED_FIELD_ID_POS])
+            .snapshot_id(-1)
+            .sequence_number(-1)
+            .data(encode_deletion_vector(&positions)?)
+            .properties(HashMap::from([
+                (
+                    "referenced-data-file".to_string(),
+                    file.file_path().to_string(),
+                ),
+                ("cardinality".to_string(), positions.len().to_string()),
+            ]))
+            .build();
+        // The blob comes right after the four magic bytes that start the file.
+        let content_offset = 4;
+        let content_size = blob.data().len() as i64;
+        writer
+            .add(blob, CompressionCodec::None)
+            .await
+            .map_err(df_err)?;
+        let file_size = writer.close().await.map_err(df_err)?.size;
+
+        let delete = DataFileBuilder::default()
+            .content(DataContentType::PositionDeletes)
+            .file_path(path)
+            .file_format(DataFileFormat::Puffin)
+            .file_size_in_bytes(file_size)
+            .record_count(positions.len())
+            .partition_spec_id(metadata.default_partition_spec_id())
+            .referenced_data_file(Some(file.file_path().to_string()))
+            .content_offset(Some(content_offset))
+            .content_size_in_bytes(Some(content_size))
+            .build()
+            .map_err(|e| exec_datafusion_err!("{e}"))?;
+        self.commit_files(std::slice::from_ref(&delete), Operation::Delete)
+            .await?;
+        Ok(delete)
+    }
+
     async fn commit_files(
         &mut self,
         files: &[DataFile],
@@ -267,10 +357,13 @@ impl FixtureTable {
             schema.clone(),
             partition_spec.as_ref().clone(),
         );
-        let mut manifest_writer = if operation == Operation::Delete {
-            builder.build_v2_deletes()
-        } else {
+        let is_v3 = metadata.format_version() == FormatVersion::V3;
+        let mut manifest_writer = if operation != Operation::Delete {
             builder.build_v2_data()
+        } else if is_v3 {
+            builder.build_v3_deletes()
+        } else {
+            builder.build_v2_deletes()
         };
         let mut summary = SnapshotSummaryCollector::default();
         for data_file in files {
@@ -296,20 +389,33 @@ impl FixtureTable {
 
         let manifest_list =
             format!("{}/metadata/snap-{snapshot_id}.avro", metadata.location());
-        let mut manifest_list_writer = ManifestListWriter::v2(
-            file_io
-                .new_output(&manifest_list)
-                .map_err(df_err)?
-                .writer()
-                .await
-                .map_err(df_err)?,
-            snapshot_id,
-            parent_snapshot_id,
-            sequence_number,
-        );
+        let manifest_list_output = file_io
+            .new_output(&manifest_list)
+            .map_err(df_err)?
+            .writer()
+            .await
+            .map_err(df_err)?;
+        let first_row_id = metadata.next_row_id();
+        let mut manifest_list_writer = if is_v3 {
+            ManifestListWriter::v3(
+                manifest_list_output,
+                snapshot_id,
+                parent_snapshot_id,
+                sequence_number,
+                Some(first_row_id),
+            )
+        } else {
+            ManifestListWriter::v2(
+                manifest_list_output,
+                snapshot_id,
+                parent_snapshot_id,
+                sequence_number,
+            )
+        };
         manifest_list_writer
             .add_manifests(manifests.into_iter())
             .map_err(df_err)?;
+        let next_row_id = manifest_list_writer.next_row_id();
         manifest_list_writer.close().await.map_err(df_err)?;
 
         let snapshot = Snapshot::builder()
@@ -325,8 +431,13 @@ impl FixtureTable {
                     metadata.current_snapshot().map(|parent| parent.summary()),
                 ),
             })
-            .with_schema_id(schema.schema_id())
-            .build();
+            .with_schema_id(schema.schema_id());
+        let snapshot = match next_row_id {
+            Some(next_row_id) => snapshot
+                .with_row_range(first_row_id, next_row_id - first_row_id)
+                .build(),
+            None => snapshot.build(),
+        };
         let metadata = metadata
             .clone()
             .into_builder(Some(self.metadata_location()?.to_string()))
@@ -337,6 +448,17 @@ impl FixtureTable {
             .metadata;
         self.commit(metadata).await
     }
+}
+
+/// Encodes `positions` as a `deletion-vector-v1` Puffin blob, which iceberg-rust
+/// can read but not write.
+fn encode_deletion_vector(positions: &RoaringTreemap) -> Result<Vec<u8>> {
+    let mut body = vec![0xD1, 0xD3, 0x39, 0x64];
+    positions.serialize_into(&mut body)?;
+    let mut blob = (body.len() as u32).to_be_bytes().to_vec();
+    blob.extend_from_slice(&body);
+    blob.extend_from_slice(&crc32fast::hash(&body).to_be_bytes());
+    Ok(blob)
 }
 
 fn next_snapshot_id(metadata: &TableMetadata) -> i64 {
